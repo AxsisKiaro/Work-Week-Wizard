@@ -1,0 +1,19 @@
+# Конфиденциальные данные
+.env
+config.py
+
+# Данные бота
+data/work_data.json
+
+# Питон
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+
+# Системные
+.DS_Store
+Thumbs.db
