@@ -19,7 +19,8 @@ if not BOT_TOKEN:
 from config import (
     TASK_TYPES, ANALYTICS_CATEGORIES, MAIN_KEYBOARD, MULTIPLE_KEYBOARD, 
     SKIP_KEYBOARD, DATA_FILE, MESSAGES, COMMAND_HANDLERS, 
-    SIMPLE_TASKS, MULTIPLE_TASKS, REPORT_PERIOD_KEYBOARD
+    SIMPLE_TASKS, MULTIPLE_TASKS, REPORT_PERIOD_KEYBOARD,
+    REPORTS_KEYBOARD, STATS_PERIOD_KEYBOARD
 )
 
 # Настройка логирования
@@ -278,6 +279,125 @@ class WorkWeekWizard:
             logging.info("Создаем новый файл данных")
             self.save_data({"tasks": [], "analytics": []})
     
+    # ==================== МЕТОДЫ ВРЕМЕННОЙ ОТСЕЧКИ ====================
+    def get_last_cutoff(self):
+        """Возвращает последнюю отсечку или None если нет"""
+        data = self.load_data()
+        return data.get("last_cutoff")
+
+    def set_cutoff(self, timestamp=None):
+        """Устанавливает новую отсечку (текущее время или указанное)"""
+        data = self.load_data()
+        
+        if timestamp is None:
+            current_time, timestamp = self.get_novosibirsk_time()
+        else:
+            current_time = datetime.fromtimestamp(timestamp)
+        
+        data["last_cutoff"] = {
+            "timestamp": timestamp,
+            "date": current_time.isoformat(),
+            "date_human": current_time.strftime("%d.%m.%Y %H:%M"),
+            "type": "manual"
+        }
+        
+        self.save_data(data)
+        return data["last_cutoff"]
+
+    def reset_cutoff(self):
+        """Удаляет отсечку"""
+        data = self.load_data()
+        if "last_cutoff" in data:
+            del data["last_cutoff"]
+            self.save_data(data)
+            return True
+        return False
+
+    def get_default_cutoff(self):
+        """Возвращает отсечку по умолчанию (начало текущей недели) если нет установленной"""
+        last_cutoff = self.get_last_cutoff()
+        if last_cutoff:
+            return datetime.fromtimestamp(last_cutoff["timestamp"])
+        
+        # Если отсечки нет, берем начало текущей недели (понедельник)
+        now = datetime.now()
+        start_of_week = now - timedelta(days=now.weekday())
+        start_of_week = datetime(start_of_week.year, start_of_week.month, start_of_week.day)
+        return start_of_week
+
+    # ==================== ОБРАБОТЧИКИ ОТЧЕТНОСТИ (новые) ====================
+    async def show_reports_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Показывает меню отчетности"""
+        await update.message.reply_text(
+            "📈 ОТЧЕТНОСТЬ И ДАННЫЕ\n\nВыберите тип отчета или действие:",
+            reply_markup=self.create_reports_keyboard()
+        )
+
+    async def show_stats_period_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Показывает меню выбора периода для статистики"""
+        await update.message.reply_text(
+            "📊 СТАТИСТИКА ПО ПЕРИОДУ\n\nВыберите период для отчета:",
+            reply_markup=self.create_stats_period_keyboard()
+        )
+
+    async def generate_cutoff_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Генерирует отчет с отсечкой и создаёт новую отсечку"""
+        try:
+            start_date = self.get_default_cutoff()
+            end_date = datetime.now()
+            period_name = f"Период с {start_date.strftime('%d.%m.%Y')} по {end_date.strftime('%d.%m.%Y')}"
+            tasks, analytics = self.report_generator.get_period_data(start_date, end_date)
+            
+            if not tasks and not analytics:
+                await update.message.reply_text("📊 За период с последней отсечки данных нет", reply_markup=self.create_reports_keyboard())
+                return
+
+            report = self.report_generator.generate_report_content(tasks, analytics, period_name)
+            self.set_cutoff()
+            report += f"\n---\n✅ Новая отсечка установлена: {datetime.now().strftime('%d.%m.%Y %H:%M')}"
+            await update.message.reply_text(report, reply_markup=self.create_reports_keyboard())
+        except Exception as e:
+            logging.error(f"Ошибка в generate_cutoff_report: {e}")
+            await update.message.reply_text("❌ Ошибка при генерации отчёта с отсечкой", reply_markup=self.create_reports_keyboard())
+
+    async def generate_report_no_cutoff(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Генерирует отчет без создания отсечки"""
+        try:
+            start_date = self.get_default_cutoff()
+            end_date = datetime.now()
+            period_name = f"Период с {start_date.strftime('%d.%m.%Y')} по {end_date.strftime('%d.%m.%Y')} (без отсечки)"
+            tasks, analytics = self.report_generator.get_period_data(start_date, end_date)
+            
+            if not tasks and not analytics:
+                await update.message.reply_text("📊 За период с последней отсечки данных нет", reply_markup=self.create_reports_keyboard())
+                return
+
+            report = self.report_generator.generate_report_content(tasks, analytics, period_name)
+            await update.message.reply_text(report, reply_markup=self.create_reports_keyboard())
+        except Exception as e:
+            logging.error(f"Ошибка в generate_report_no_cutoff: {e}")
+            await update.message.reply_text("❌ Ошибка при генерации отчёта", reply_markup=self.create_reports_keyboard())
+
+    async def handle_reset_cutoff(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработчик сброса отсечки (из кнопки)"""
+        if self.reset_cutoff():
+            await update.message.reply_text("✅ Отсечка сброшена. Следующий отчёт пойдёт с начала недели.", reply_markup=self.create_reports_keyboard())
+        else:
+            await update.message.reply_text("ℹ️ Отсечка не была установлена.", reply_markup=self.create_reports_keyboard())
+
+    async def create_backup(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Создает бэкап данных"""
+        try:
+            import shutil, os
+            os.makedirs("backups", exist_ok=True)
+            filename = f"backups/work_data_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            shutil.copy2(DATA_FILE, filename)
+            await update.message.reply_text(f"✅ Бэкап сохранён: {filename}", reply_markup=self.create_reports_keyboard())
+        except Exception as e:
+            logging.error(f"Ошибка бэкапа: {e}")
+            await update.message.reply_text("❌ Не удалось создать бэкап", reply_markup=self.create_reports_keyboard())
+
+    
     # ==================== ОБРАБОТЧИКИ КОМАНД ====================
     def setup_handlers(self):
         """Регистрация обработчиков команд"""
@@ -327,6 +447,12 @@ class WorkWeekWizard:
     
     def create_report_period_keyboard(self):
         return ReplyKeyboardMarkup(REPORT_PERIOD_KEYBOARD, resize_keyboard=True)
+    
+    def create_reports_keyboard(self):
+      return ReplyKeyboardMarkup(REPORTS_KEYBOARD, resize_keyboard=True)
+
+    def create_stats_period_keyboard(self):
+     return ReplyKeyboardMarkup(STATS_PERIOD_KEYBOARD, resize_keyboard=True)
     
     # ==================== ОСНОВНЫЕ КОМАНДЫ ====================
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -723,6 +849,150 @@ class WorkWeekWizard:
         print("🧙‍♂️ Work Week Wizard запускается...")
         print("📊 Система отчетов активирована")
         self.application.run_polling()
+
+# ==================== НОВАЯ НАВИГАЦИЯ И ОТЧЕТНОСТЬ ====================
+
+async def show_reports_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает меню отчетности"""
+    await update.message.reply_text(
+        "📈 ОТЧЕТНОСТЬ И ДАННЫЕ\n\n"
+        "Выберите тип отчета или действие:",
+        reply_markup=self.create_reports_keyboard()
+    )
+
+async def show_stats_period_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает меню выбора периода для статистики"""
+    await update.message.reply_text(
+        "📊 СТАТИСТИКА ПО ПЕРИОДУ\n\n"
+        "Выберите период для отчета:",
+        reply_markup=self.create_stats_period_keyboard()
+    )
+
+# ==================== ОСНОВНЫЕ ФУНКЦИИ ОТЧЕТНОСТИ ====================
+
+async def generate_cutoff_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Генерирует отчет с отсечкой до текущего момента и создает новую отсечку"""
+    try:
+        # Получаем данные от последней отсечки до сейчас
+        start_date = self.get_default_cutoff()
+        end_date = datetime.now()
+        
+        # Генерируем периодное имя
+        period_name = f"Период с {start_date.strftime('%d.%m.%Y')} по {end_date.strftime('%d.%m.%Y')}"
+        
+        # Получаем данные за период
+        tasks, analytics = self.report_generator.get_period_data(start_date, end_date)
+        
+        if len(tasks) == 0 and len(analytics) == 0:
+            await update.message.reply_text(
+                "📊 За период с последней отсечки данных не найдено",
+                reply_markup=self.create_reports_keyboard()
+            )
+            return
+        
+        # Генерируем отчет
+        report_content = self.report_generator.generate_report_content(tasks, analytics, period_name)
+        
+        # Создаем новую отсечку
+        self.set_cutoff()
+        current_time, _ = self.get_novosibirsk_time()
+        
+        # Добавляем информацию об отсечке в отчет
+        report_content += f"\n---\n✅ Создана новая отсечка: {current_time.strftime('%d.%m.%Y %H:%M')}"
+        
+        await update.message.reply_text(
+            report_content,
+            reply_markup=self.create_reports_keyboard()
+        )
+        
+    except Exception as e:
+        logging.error(f"Ошибка при генерации отчета с отсечкой: {e}")
+        await update.message.reply_text(
+            "❌ Ошибка при генерации отчета",
+            reply_markup=self.create_reports_keyboard()
+        )
+
+async def generate_report_no_cutoff(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Генерирует отчет без создания отсечки"""
+    try:
+        # Получаем данные от последней отсечки до сейчас
+        start_date = self.get_default_cutoff()
+        end_date = datetime.now()
+        
+        # Генерируем периодное имя
+        period_name = f"Период с {start_date.strftime('%d.%m.%Y')} по {end_date.strftime('%d.%m.%Y')} (без отсечки)"
+        
+        # Получаем данные за период
+        tasks, analytics = self.report_generator.get_period_data(start_date, end_date)
+        
+        if len(tasks) == 0 and len(analytics) == 0:
+            await update.message.reply_text(
+                "📊 За период с последней отсечки данных не найдено",
+                reply_markup=self.create_reports_keyboard()
+            )
+            return
+        
+        # Генерируем отчет
+        report_content = self.report_generator.generate_report_content(tasks, analytics, period_name)
+        
+        await update.message.reply_text(
+            report_content,
+            reply_markup=self.create_reports_keyboard()
+        )
+        
+    except Exception as e:
+        logging.error(f"Ошибка при генерации отчета без отсечки: {e}")
+        await update.message.reply_text(
+            "❌ Ошибка при генерации отчета",
+            reply_markup=self.create_reports_keyboard()
+        )
+
+async def reset_cutoff(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Сбрасывает последнюю отсечку"""
+    try:
+        if self.reset_cutoff():
+            await update.message.reply_text(
+                "✅ Отсечка сброшена. Следующий отчет будет включать данные с начала недели.",
+                reply_markup=self.create_reports_keyboard()
+            )
+        else:
+            await update.message.reply_text(
+                "ℹ️ Отсечка не была установлена",
+                reply_markup=self.create_reports_keyboard()
+            )
+    except Exception as e:
+        logging.error(f"Ошибка при сбросе отсечки: {e}")
+        await update.message.reply_text(
+            "❌ Ошибка при сбросе отсечки",
+            reply_markup=self.create_reports_keyboard()
+        )
+
+async def create_backup(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Создает бэкап данных"""
+    try:
+        # Простая реализация бэкапа - копирование файла
+        import shutil
+        import os
+        
+        backup_dir = "backups"
+        os.makedirs(backup_dir, exist_ok=True)
+        
+        current_time = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_file = os.path.join(backup_dir, f"work_data_backup_{current_time}.json")
+        
+        shutil.copy2(DATA_FILE, backup_file)
+        
+        await update.message.reply_text(
+            f"✅ Бэкап создан: {backup_file}",
+            reply_markup=self.create_reports_keyboard()
+        )
+        
+    except Exception as e:
+        logging.error(f"Ошибка при создании бэкапа: {e}")
+        await update.message.reply_text(
+            "❌ Ошибка при создании бэкапа",
+            reply_markup=self.create_reports_keyboard()
+        )
 
 if __name__ == "__main__":
     wizard = WorkWeekWizard(BOT_TOKEN)
